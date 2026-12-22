@@ -3,10 +3,10 @@
 Pushes your Lumiverse chats to a private GitHub repo as readable Markdown, so
 ChatGPT or Codex can read them.
 
-- Each chat overwrites its own file: `chats/<chat-name>-<id>.md`
+- Each chat has one file: `chats/<chat-name>-<id>.md`. Renaming the chat keeps
+  the same file (the title inside it updates)
 - The most recently pushed chat is also copied to `chats/latest.md`
-- Auto-push waits until the chat has been quiet (default 5 minutes), so you get
-  one commit per session instead of one per reply
+- Auto-push runs once the chat has been quiet (default 10 seconds)
 - **Push this chat now** button in the drawer tab
 
 ## Setup
@@ -25,8 +25,8 @@ ChatGPT or Codex can read them.
 
 | Permission | Why |
 | --- | --- |
-| `chats` | Find the chat you have open |
+| `chats` | Find the chat you have open, and notice new replies for auto-push |
 | `chat_mutation` | Read the chat's messages (Lumiverse puts message reading under this one; nothing is changed) |
-| `generation` | Notice when an AI reply finishes, for auto-push |
+| `generation` | Extra signal that an AI reply finished |
 | `cors_proxy` | Send the file to api.github.com |
 | `ui_panels` | The drawer tab |
