@@ -46,6 +46,10 @@ function toBase64(text) {
   return btoa(out);
 }
 
+// The model's hidden thinking. Lumiverse keeps four copies per reply, which made
+// files so big that uploads hit its 30-second request limit.
+const SKIP_EXTRA = new Set(['reasoning', 'reasoningBySwipe', 'reasoningCarrier', 'reasoningCarrierBySwipe']);
+
 function chatToMarkdown(chat, messages, includeData) {
   const firstBot = messages.find(m => !m.is_user)?.name;
   const title = chat?.name || firstBot || 'Chat';
@@ -67,7 +71,8 @@ function chatToMarkdown(chat, messages, includeData) {
     lines.push('', `### #${m.index_in_chat ?? '?'} · ${who} (${m.role || (m.is_user ? 'user' : 'assistant')})${date}${swipe}`, '', String(m.content ?? ''));
     if (includeData) {
       const data = {};
-      if (m.extra && Object.keys(m.extra).length) data.extra = m.extra;
+      const extra = Object.fromEntries(Object.entries(m.extra || {}).filter(([k]) => !SKIP_EXTRA.has(k)));
+      if (Object.keys(extra).length) data.extra = extra;
       if (m.metadata && Object.keys(m.metadata).length) data.metadata = m.metadata;
       if (Object.keys(data).length) {
         lines.push('', '<details><summary>message data</summary>', '', '```json', JSON.stringify(data), '```', '', '</details>');

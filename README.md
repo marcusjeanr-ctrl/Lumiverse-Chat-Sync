@@ -7,6 +7,7 @@ ChatGPT or Codex can read them.
   the same file (the title inside it updates)
 - The most recently pushed chat is also copied to `chats/latest.md`
 - Auto-push runs once the chat has been quiet (default 10 seconds)
+- The AI's hidden thinking is left out, to keep files small enough to upload
 - **Push this chat now** button in the drawer tab
 
 ## Setup
