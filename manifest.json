@@ -1,0 +1,10 @@
+{
+  "display_name": "Chat Sync to GitHub",
+  "loading_order": 100,
+  "js": "sillytavern/index.js",
+  "css": "sillytavern/style.css",
+  "author": "Finserrr",
+  "version": "1.0.3",
+  "homePage": "https://github.com/marcusjeanr-ctrl/Lumiverse-Chat-Sync",
+  "auto_update": false
+}

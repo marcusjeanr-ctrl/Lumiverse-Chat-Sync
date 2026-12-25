@@ -1,0 +1,6 @@
+#chat-sync-settings { display: flex; flex-direction: column; gap: 5px; }
+#chat-sync-settings .cs-row { display: flex; gap: 8px; }
+#chat-sync-settings .cs-row > * { flex: 1; }
+#chat-sync-settings .cs-status { padding: 6px 8px; border-radius: 6px; background: #8882; white-space: pre-wrap; overflow-wrap: anywhere; }
+#chat-sync-settings .cs-status.err { background: #c443; }
+#chat-sync-settings .cs-status.ok { background: #4a73; }

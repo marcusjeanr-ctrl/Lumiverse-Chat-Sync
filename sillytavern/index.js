@@ -1,0 +1,271 @@
+// Chat Sync to GitHub — SillyTavern version.
+// Turns the open chat into one Markdown file and writes it to a GitHub repo.
+// Each chat keeps one file for life (matched by the ID SillyTavern gives every
+// chat, so renaming it doesn't make a new one), plus latest.md.
+
+const KEY = 'chat_sync_github';
+const TOKEN_KEY = 'chat_sync_github_token'; // this browser only, never in settings.json
+const DEFAULTS = { repo: '', branch: 'main', folder: 'chats', autoSeconds: 10, includeData: true };
+const context = () => SillyTavern.getContext();
+
+const timers = new Map(); // chat ID -> { id, first, snapshot }
+const lastPushed = new Map(); // chat ID -> content last pushed, minus the export time
+let queue = Promise.resolve(); // pushes run one at a time so they can't collide
+
+function settings() {
+  const all = context().extensionSettings;
+  all[KEY] = { ...DEFAULTS, ...all[KEY] };
+  return all[KEY];
+}
+
+function getToken() { try { return localStorage.getItem(TOKEN_KEY) || ''; } catch { return ''; } }
+
+function cleanRepo(value) {
+  const repo = String(value || '').trim().replace(/^https?:\/\/github\.com\//i, '').replace(/\/+$/, '').replace(/\.git$/, '');
+  return /^[\w.-]+\/[\w.-]+$/.test(repo) ? repo : '';
+}
+
+// --- chat -> Markdown -------------------------------------------------------
+
+function slug(text) {
+  return String(text || '').toLowerCase().normalize('NFKD').replace(/[^\w\s-]/g, '').trim().replace(/[\s_]+/g, '-').replace(/-+/g, '-').slice(0, 50) || 'chat';
+}
+
+function toBase64(text) {
+  const bytes = new TextEncoder().encode(text);
+  let out = '';
+  for (let i = 0; i < bytes.length; i += 0x8000) out += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
+  return btoa(out);
+}
+
+// The open chat as it is now. The message list is copied because SillyTavern
+// empties it when you switch chats, which may happen before the push runs.
+function takeSnapshot() {
+  const { chat, chatMetadata, characters, characterId, groupId, groups, getCurrentChatId } = context();
+  const chatName = getCurrentChatId();
+  if (!chatName || !chat?.length) return null;
+  const owner = groupId ? groups.find(g => g.id == groupId)?.name : characters[characterId]?.name;
+  const name = String(chatName);
+  return {
+    id: String(chatMetadata?.integrity || slug(name)),
+    title: owner && !name.startsWith(owner) ? `${owner} - ${name}` : name,
+    messages: [...chat],
+  };
+}
+
+// Hidden thinking is left out to keep files small. Everything else that
+// SillyTavern or an extension stored on a message goes under "message data".
+const SKIP_EXTRA = new Set(['reasoning', 'reasoning_signature', 'reasoning_display_text']);
+const PLAIN_FIELDS = new Set(['name', 'is_user', 'is_system', 'send_date', 'mes', 'extra', 'swipes', 'swipe_id', 'swipe_info', 'gen_started', 'gen_finished', 'force_avatar', 'original_avatar', 'title']);
+const hasKeys = value => Object.keys(value).length > 0;
+const noInlineFiles = (_key, value) => typeof value === 'string' && /^data:[\w/+.-]+;base64,/.test(value) ? '[embedded file]' : value;
+
+function toMarkdown({ id, title, messages }, includeData) {
+  const lines = [`# ${title}`, '', `- Chat ID: ${id}`, `- Exported: ${new Date().toISOString()}`, `- Messages: ${messages.length}`, '', '---'];
+  messages.forEach((m, index) => {
+    const when = new Date(m.send_date);
+    const date = !m.send_date ? '' : ` · ${isNaN(when) ? m.send_date : when.toISOString()}`;
+    const swipe = m.swipes?.length > 1 ? ` · swipe ${(m.swipe_id ?? 0) + 1}/${m.swipes.length}` : '';
+    const hidden = m.is_system ? ' · hidden from AI' : '';
+    lines.push('', `### #${index} · ${m.name || 'Unknown'} (${m.is_user ? 'user' : 'assistant'})${date}${swipe}${hidden}`, '', String(m.mes ?? ''));
+    if (!includeData) return;
+    const extra = Object.fromEntries(Object.entries(m.extra || {}).filter(([k]) => !SKIP_EXTRA.has(k)));
+    const other = Object.fromEntries(Object.entries(m).filter(([k]) => !PLAIN_FIELDS.has(k)));
+    const data = { ...(hasKeys(extra) ? { extra } : {}), ...other };
+    if (hasKeys(data)) lines.push('', '<details><summary>message data</summary>', '', '```json', JSON.stringify(data, noInlineFiles), '```', '', '</details>');
+  });
+  return lines.join('\n') + '\n';
+}
+
+// --- GitHub -----------------------------------------------------------------
+
+async function github(token, method, url, body) {
+  let res;
+  try {
+    res = await fetch(url, {
+      method,
+      cache: 'no-store', // a cached listing would carry outdated file versions
+      headers: { Authorization: `Bearer ${token}`, Accept: 'application/vnd.github+json', ...(body ? { 'Content-Type': 'application/json' } : {}) },
+      body: body ? JSON.stringify(body) : undefined,
+    });
+  } catch { throw new Error('Could not reach GitHub. Check your internet connection.'); }
+  return { status: res.status, json: await res.json().catch(() => null) };
+}
+
+const contentsUrl = (s, path) => `https://api.github.com/repos/${s.repo}/contents/${path.split('/').filter(Boolean).map(encodeURIComponent).join('/')}`;
+
+async function listFolder(token, s) {
+  const res = await github(token, 'GET', `${contentsUrl(s, s.folder)}?ref=${encodeURIComponent(s.branch)}`);
+  if (res.status === 401) throw new Error('GitHub rejected the token (401). Check it or make a new one.');
+  if (res.status === 404) return []; // folder not created yet
+  if (res.status !== 200 || !Array.isArray(res.json)) throw new Error(`Could not list the chats folder (GitHub ${res.status}). Nothing was pushed.`);
+  return res.json.filter(f => f.type === 'file');
+}
+
+// `pick` finds the existing file in the folder; `path` is used when there is none.
+async function putFile(token, s, pick, path, content, message) {
+  for (let attempt = 1; ; attempt++) {
+    const existing = (await listFolder(token, s)).find(pick);
+    const target = existing?.path || path;
+    const res = await github(token, 'PUT', contentsUrl(s, target), { message, content: toBase64(content), branch: s.branch, ...(existing ? { sha: existing.sha } : {}) });
+    if (res.status === 200 || res.status === 201) return target;
+    // Something else committed at the same moment: look again and retry.
+    if (res.status === 409 && attempt < 4) { await new Promise(r => setTimeout(r, attempt * 1500)); continue; }
+    if (res.status === 401) throw new Error('GitHub rejected the token (401). Check it or make a new one.');
+    if (res.status === 403) throw new Error('Token lacks permission. It needs Contents: Read and write on this repo.');
+    if (res.status === 404) throw new Error(`Repo "${s.repo}" or branch "${s.branch}" not found, or the token can't write to it.`);
+    if (res.status === 409) throw new Error('GitHub reported a conflict. Try again.');
+    throw new Error(`GitHub error ${res.status}: ${res.json?.message || 'unknown'}`);
+  }
+}
+
+// --- pushing ----------------------------------------------------------------
+
+function push(snapshot, auto) {
+  queue = queue.then(() => pushNow(snapshot, auto));
+  return queue;
+}
+
+async function pushNow(snapshot, auto) {
+  try {
+    const s = { ...settings() };
+    const token = getToken();
+    if (!s.repo) throw new Error('Set the repo first (owner/name).');
+    if (!token) throw new Error('Add your GitHub token first.');
+    if (!snapshot) throw new Error('Open a chat first.');
+    const { id, title, messages } = snapshot;
+    const markdown = toMarkdown(snapshot, s.includeData);
+    const content = markdown.replace(/^- Exported: .*$/m, '');
+    if (auto && lastPushed.get(id) === content) return; // nothing new
+    const folder = s.folder ? `${s.folder}/` : '';
+    const suffix = `-${id.slice(0, 8)}.md`;
+    const file = await putFile(token, s, f => f.name.endsWith(suffix), `${folder}${slug(title)}${suffix}`, markdown, `Sync "${title}" (${messages.length} messages)`);
+    await putFile(token, s, f => f.name === 'latest.md', `${folder}latest.md`, markdown, `latest: ${title}`);
+    lastPushed.set(id, content);
+    report(true, `Pushed "${title}" (${messages.length} messages) to ${s.repo}/${file}`, auto);
+  } catch (err) {
+    report(false, err?.message || String(err), auto);
+  }
+}
+
+// Auto-push: wait until the chat has been quiet for the chosen time, then push.
+// Steady play can't hold it off forever: it waits at most twice that (min 1 minute).
+function scheduleAuto() {
+  const s = settings();
+  if (!s.autoSeconds || !s.repo || !getToken()) return;
+  const snapshot = takeSnapshot();
+  if (!snapshot) return;
+  const quiet = s.autoSeconds * 1000;
+  const now = Date.now();
+  const pending = timers.get(snapshot.id);
+  const first = pending?.first ?? now;
+  clearTimeout(pending?.id);
+  const wait = Math.max(0, Math.min(quiet, first + Math.max(quiet * 2, 60_000) - now));
+  timers.set(snapshot.id, { first, snapshot, id: setTimeout(() => runAuto(snapshot.id), wait) });
+}
+
+function runAuto(chatId) {
+  const pending = timers.get(chatId);
+  if (!pending) return;
+  const current = takeSnapshot();
+  const stillOpen = current?.id === chatId;
+  // A reply is being written: wait for it instead of pushing half of it.
+  if (stillOpen && document.body.dataset.generating) {
+    pending.id = setTimeout(() => runAuto(chatId), 3000);
+    return;
+  }
+  timers.delete(chatId);
+  push(stillOpen ? current : pending.snapshot, true);
+}
+
+// --- interface --------------------------------------------------------------
+
+let statusBox;
+function report(ok, text, auto) {
+  statusBox.textContent = (auto ? 'Auto: ' : '') + text;
+  statusBox.className = `cs-status ${ok ? 'ok' : 'err'}`;
+  // Auto-push stays silent unless something is wrong.
+  if (!ok) toastr.error(text, 'Chat Sync', { preventDuplicates: true });
+  else if (!auto) toastr.success(text, 'Chat Sync');
+}
+
+function pushOpenChat() {
+  if (document.body.dataset.generating) { report(false, 'Wait for the reply to finish, then push.'); return; }
+  statusBox.textContent = 'Pushing…'; statusBox.className = 'cs-status';
+  push(takeSnapshot(), false);
+}
+
+function addInterface() {
+  const root = document.createElement('div');
+  root.innerHTML = `
+    <div class="inline-drawer">
+      <div class="inline-drawer-toggle inline-drawer-header"><b>Chat Sync to GitHub</b><div class="inline-drawer-icon fa-solid fa-circle-chevron-down down"></div></div>
+      <div class="inline-drawer-content"><div id="chat-sync-settings">
+        <label for="cs-repo">GitHub repo <small>owner/name, e.g. marcusjeanr-ctrl/lumiverse-chats</small></label>
+        <input id="cs-repo" class="text_pole" autocomplete="off" spellcheck="false">
+        <div class="cs-row">
+          <label>Branch<input id="cs-branch" class="text_pole" autocomplete="off" spellcheck="false"></label>
+          <label>Folder<input id="cs-folder" class="text_pole" autocomplete="off" spellcheck="false"></label>
+        </div>
+        <label for="cs-token">GitHub token <small id="cs-token-state"></small></label>
+        <input id="cs-token" class="text_pole" type="password" autocomplete="off" placeholder="Paste a new token to replace">
+        <label for="cs-auto">Auto-push <small>after the chat has been quiet this long</small></label>
+        <select id="cs-auto" class="text_pole">
+          <option value="0">Off (button only)</option><option value="10">10 seconds</option><option value="60">1 minute</option>
+          <option value="300">5 minutes</option><option value="900">15 minutes</option><option value="1800">30 minutes</option>
+        </select>
+        <label class="checkbox_label"><input type="checkbox" id="cs-data"><span>Include message data (tracker/extension info, useful for bug review)</span></label>
+        <div class="cs-row">
+          <button id="cs-save" type="button" class="menu_button">Save</button>
+          <button id="cs-forget" type="button" class="menu_button">Forget token</button>
+          <button id="cs-push" type="button" class="menu_button">Push this chat now</button>
+        </div>
+        <div id="cs-status" class="cs-status" role="status"></div>
+      </div></div>
+    </div>`;
+  document.querySelector('#extensions_settings2, #extensions_settings').append(root);
+  const $ = id => root.querySelector('#' + id);
+  statusBox = $('cs-status');
+
+  const show = () => {
+    const s = settings();
+    $('cs-repo').value = s.repo; $('cs-branch').value = s.branch; $('cs-folder').value = s.folder;
+    $('cs-auto').value = String(s.autoSeconds); $('cs-data').checked = s.includeData;
+    $('cs-token-state').textContent = getToken() ? 'saved ✓ (in this browser)' : 'not set in this browser';
+  };
+  show();
+  statusBox.textContent = settings().repo && getToken() ? 'Ready.' : 'Fill in the repo and token, then Save.';
+
+  $('cs-save').onclick = () => {
+    const repo = cleanRepo($('cs-repo').value);
+    if (!repo) { report(false, 'The repo should look like owner/name.'); return; }
+    Object.assign(settings(), {
+      repo, branch: $('cs-branch').value.trim() || 'main', folder: $('cs-folder').value.trim().replace(/^\/+|\/+$/g, ''),
+      autoSeconds: Number($('cs-auto').value), includeData: $('cs-data').checked,
+    });
+    context().saveSettingsDebounced();
+    const token = $('cs-token').value.trim();
+    if (token) {
+      try { localStorage.setItem(TOKEN_KEY, token); } catch { report(false, 'This browser would not store the token.'); return; }
+      $('cs-token').value = '';
+    }
+    show(); report(true, 'Settings saved.');
+  };
+  $('cs-forget').onclick = () => { localStorage.removeItem(TOKEN_KEY); show(); report(true, 'Token removed from this browser.'); };
+  $('cs-push').onclick = pushOpenChat;
+
+  // Same button in the wand menu, so it's reachable while playing.
+  const item = document.createElement('div');
+  item.className = 'list-group-item flex-container flexGap5 interactable';
+  item.tabIndex = 0;
+  item.innerHTML = '<div class="fa-solid fa-cloud-arrow-up extensionsMenuExtensionButton"></div><span>Push chat to GitHub</span>';
+  item.onclick = pushOpenChat;
+  document.querySelector('#extensionsMenu')?.append(item);
+}
+
+addInterface();
+{
+  const { eventSource, eventTypes: e } = context();
+  eventSource.on(e.MESSAGE_RECEIVED, (_id, type) => { if (type !== 'first_message') scheduleAuto(); });
+  for (const name of [e.MESSAGE_EDITED, e.MESSAGE_SWIPED, e.MESSAGE_DELETED]) eventSource.on(name, scheduleAuto);
+}

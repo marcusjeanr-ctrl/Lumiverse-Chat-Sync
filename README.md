@@ -31,3 +31,14 @@ ChatGPT or Codex can read them.
 | `generation` | Extra signal that an AI reply finished |
 | `cors_proxy` | Send the file to api.github.com |
 | `ui_panels` | The drawer tab |
+
+## SillyTavern
+
+The same repo also installs in SillyTavern: **Extensions → Install extension**,
+paste this repo's URL, then reload the page. Steps 1 and 2 above are the same;
+enter the repo and token under **Extensions → Chat Sync to GitHub**.
+
+- **Push chat to GitHub** is also in the wand menu.
+- The token is kept in that browser only, unencrypted, so enter it once on each
+  device. Other extensions could read it: limit it to the chats repo.
+- Auto-push runs only while SillyTavern is open in a browser that has the token.
