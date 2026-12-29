@@ -39,6 +39,9 @@ paste this repo's URL, then reload the page. Steps 1 and 2 above are the same;
 enter the repo and token under **Extensions → Chat Sync to GitHub**.
 
 - **Push chat to GitHub** is also in the wand menu.
-- The token is kept in that browser only, unencrypted, so enter it once on each
-  device. Other extensions could read it: limit it to the chats repo.
-- Auto-push runs only while SillyTavern is open in a browser that has the token.
+- The token is saved on your SillyTavern server with your other API keys, so you
+  enter it once and every browser can use it. Older SillyTavern versions can't do
+  this; there it is kept, unencrypted, in the browser you entered it in.
+- Limit the token to the chats repo: other extensions can also use it for requests
+  to GitHub.
+- Auto-push runs only while SillyTavern is open in a browser.

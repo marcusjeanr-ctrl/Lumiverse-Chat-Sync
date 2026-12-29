@@ -4,7 +4,8 @@
 // chat, so renaming it doesn't make a new one), plus latest.md.
 
 const KEY = 'chat_sync_github';
-const TOKEN_KEY = 'chat_sync_github_token'; // this browser only, never in settings.json
+const TOKEN_KEY = 'chat_sync_github_token'; // browser storage, only for older SillyTavern versions
+const API = 'https://api.github.com/graphql';
 const DEFAULTS = { repo: '', branch: 'main', folder: 'chats', autoSeconds: 10, includeData: true };
 const context = () => SillyTavern.getContext();
 
@@ -18,7 +19,42 @@ function settings() {
   return all[KEY];
 }
 
-function getToken() { try { return localStorage.getItem(TOKEN_KEY) || ''; } catch { return ''; } }
+// --- token ------------------------------------------------------------------
+// Newer SillyTavern versions keep the token on the server, shared by every
+// browser, and add it to requests themselves. Older ones can't, so there it
+// stays in the one browser it was entered in.
+
+const server = () => context().providerRequests;
+const onServer = () => !!server()?.hasKey(API);
+function browserToken() { try { return localStorage.getItem(TOKEN_KEY) || ''; } catch { return ''; } }
+const hasToken = () => onServer() || !!browserToken();
+
+// Removes the tokens Chat Sync saved on the server, except the one to keep.
+async function dropServerTokens(secrets, keep) {
+  const key = server().getKeyName(API);
+  const old = (secrets.secret_state[key] || []).filter(k => k.label === 'Chat Sync' && k.id !== keep);
+  for (const { id } of old) {
+    await fetch('/api/secrets/delete', { method: 'POST', headers: context().getRequestHeaders(), body: JSON.stringify({ key, id }) });
+  }
+  await secrets.readSecretState();
+}
+
+async function saveToken(token) {
+  if (!server()) {
+    try { localStorage.setItem(TOKEN_KEY, token); } catch { throw new Error('This browser would not store the token.'); }
+    return;
+  }
+  const secrets = await import('/scripts/secrets.js');
+  const id = await secrets.writeSecret(server().getKeyName(API), token, 'Chat Sync');
+  if (!id) throw new Error('SillyTavern could not save the token.');
+  await dropServerTokens(secrets, id);
+  localStorage.removeItem(TOKEN_KEY);
+}
+
+async function forgetToken() {
+  try { localStorage.removeItem(TOKEN_KEY); } catch { /* Nothing was stored. */ }
+  if (server()) await dropServerTokens(await import('/scripts/secrets.js'));
+}
 
 function cleanRepo(value) {
   const repo = String(value || '').trim().replace(/^https?:\/\/github\.com\//i, '').replace(/\/+$/, '').replace(/\.git$/, '');
@@ -79,43 +115,61 @@ function toMarkdown({ id, title, messages }, includeData) {
 
 // --- GitHub -----------------------------------------------------------------
 
-async function github(token, method, url, body) {
+async function github(query, variables) {
+  const request = { method: 'POST', body: { query, variables } };
   let res;
-  try {
-    res = await fetch(url, {
-      method,
-      cache: 'no-store', // a cached listing would carry outdated file versions
-      headers: { Authorization: `Bearer ${token}`, Accept: 'application/vnd.github+json', ...(body ? { 'Content-Type': 'application/json' } : {}) },
-      body: body ? JSON.stringify(body) : undefined,
-    });
-  } catch { throw new Error('Could not reach GitHub. Check your internet connection.'); }
-  return { status: res.status, json: await res.json().catch(() => null) };
+  if (onServer()) {
+    res = await server().send({ url: API, ...request });
+  } else {
+    try {
+      res = await fetch(API, { method: 'POST', headers: { Authorization: `Bearer ${browserToken()}`, 'Content-Type': 'application/json' }, body: JSON.stringify(request.body) });
+    } catch { throw new Error('Could not reach GitHub. Check your internet connection.'); }
+  }
+  const json = await res.json().catch(() => null);
+  if (res.status === 401) throw new Error('GitHub rejected the token (401). It may have expired. Paste a new one and Save.');
+  const problem = json?.errors?.[0];
+  if (problem) {
+    if (problem.type === 'FORBIDDEN' || /not accessible/i.test(problem.message)) throw new Error('Token lacks permission. It needs Contents: Read and write on this repo.');
+    if (problem.type === 'NOT_FOUND') throw new Error(`Repo "${settings().repo}" not found, or the token can't see it.`);
+    throw Object.assign(new Error(`GitHub: ${problem.message}`), { outdated: problem.type === 'STALE_DATA' || /expected branch to point/i.test(problem.message) });
+  }
+  if (!res.ok || !json?.data) throw new Error(`GitHub error ${res.status}: ${json?.message || 'unknown'}`);
+  return json.data;
 }
 
-const contentsUrl = (s, path) => `https://api.github.com/repos/${s.repo}/contents/${path.split('/').filter(Boolean).map(encodeURIComponent).join('/')}`;
-
-async function listFolder(token, s) {
-  const res = await github(token, 'GET', `${contentsUrl(s, s.folder)}?ref=${encodeURIComponent(s.branch)}`);
-  if (res.status === 401) throw new Error('GitHub rejected the token (401). Check it or make a new one.');
-  if (res.status === 404) return []; // folder not created yet
-  if (res.status !== 200 || !Array.isArray(res.json)) throw new Error(`Could not list the chats folder (GitHub ${res.status}). Nothing was pushed.`);
-  return res.json.filter(f => f.type === 'file');
+// The newest commit on the branch, and the files already in the chats folder.
+async function readRepo(s) {
+  const [owner, name] = s.repo.split('/');
+  const { repository } = await github(`query($owner: String!, $name: String!, $ref: String!, $folder: String!) {
+    repository(owner: $owner, name: $name) {
+      ref(qualifiedName: $ref) { target { oid } }
+      object(expression: $folder) { ... on Tree { entries { name type } } }
+    }
+  }`, { owner, name, ref: `refs/heads/${s.branch}`, folder: `${s.branch}:${s.folder}` });
+  if (!repository) throw new Error(`Repo "${s.repo}" not found, or the token can't see it.`);
+  if (!repository.ref) throw new Error(`Branch "${s.branch}" not found in ${s.repo}. If the repo is empty, add a README to it first.`);
+  return { head: repository.ref.target.oid, files: (repository.object?.entries || []).filter(f => f.type === 'blob').map(f => f.name) };
 }
 
-// `pick` finds the existing file in the folder; `path` is used when there is none.
-async function putFile(token, s, pick, path, content, message) {
+// Writes the chat's file and latest.md in one commit. Returns the chat's file path.
+async function commitChat(s, suffix, newName, markdown, message) {
+  const folder = s.folder ? `${s.folder}/` : '';
+  const contents = toBase64(markdown);
   for (let attempt = 1; ; attempt++) {
-    const existing = (await listFolder(token, s)).find(pick);
-    const target = existing?.path || path;
-    const res = await github(token, 'PUT', contentsUrl(s, target), { message, content: toBase64(content), branch: s.branch, ...(existing ? { sha: existing.sha } : {}) });
-    if (res.status === 200 || res.status === 201) return target;
-    // Something else committed at the same moment: look again and retry.
-    if (res.status === 409 && attempt < 4) { await new Promise(r => setTimeout(r, attempt * 1500)); continue; }
-    if (res.status === 401) throw new Error('GitHub rejected the token (401). Check it or make a new one.');
-    if (res.status === 403) throw new Error('Token lacks permission. It needs Contents: Read and write on this repo.');
-    if (res.status === 404) throw new Error(`Repo "${s.repo}" or branch "${s.branch}" not found, or the token can't write to it.`);
-    if (res.status === 409) throw new Error('GitHub reported a conflict. Try again.');
-    throw new Error(`GitHub error ${res.status}: ${res.json?.message || 'unknown'}`);
+    const { head, files } = await readRepo(s);
+    const path = folder + (files.find(name => name.endsWith(suffix)) || newName);
+    try {
+      await github('mutation($input: CreateCommitOnBranchInput!) { createCommitOnBranch(input: $input) { commit { oid } } }', { input: {
+        branch: { repositoryNameWithOwner: s.repo, branchName: s.branch },
+        message: { headline: message }, expectedHeadOid: head,
+        fileChanges: { additions: [{ path, contents }, { path: `${folder}latest.md`, contents }] },
+      } });
+      return path;
+    } catch (err) {
+      // Something else committed at the same moment: look again and retry.
+      if (!err.outdated || attempt >= 4) throw err;
+      await new Promise(done => setTimeout(done, attempt * 1500));
+    }
   }
 }
 
@@ -129,18 +183,15 @@ function push(snapshot, auto) {
 async function pushNow(snapshot, auto) {
   try {
     const s = { ...settings() };
-    const token = getToken();
     if (!s.repo) throw new Error('Set the repo first (owner/name).');
-    if (!token) throw new Error('Add your GitHub token first.');
+    if (!hasToken()) throw new Error('Add your GitHub token first.');
     if (!snapshot) throw new Error('Open a chat first.');
     const { id, title, messages } = snapshot;
     const markdown = toMarkdown(snapshot, s.includeData);
     const content = markdown.replace(/^- Exported: .*$/m, '');
     if (auto && lastPushed.get(id) === content) return; // nothing new
-    const folder = s.folder ? `${s.folder}/` : '';
     const suffix = `-${id.slice(0, 8)}.md`;
-    const file = await putFile(token, s, f => f.name.endsWith(suffix), `${folder}${slug(title)}${suffix}`, markdown, `Sync "${title}" (${messages.length} messages)`);
-    await putFile(token, s, f => f.name === 'latest.md', `${folder}latest.md`, markdown, `latest: ${title}`);
+    const file = await commitChat(s, suffix, slug(title) + suffix, markdown, `Sync "${title}" (${messages.length} messages)`);
     lastPushed.set(id, content);
     report(true, `Pushed "${title}" (${messages.length} messages) to ${s.repo}/${file}`, auto);
   } catch (err) {
@@ -152,7 +203,7 @@ async function pushNow(snapshot, auto) {
 // Steady play can't hold it off forever: it waits at most twice that (min 1 minute).
 function scheduleAuto() {
   const s = settings();
-  if (!s.autoSeconds || !s.repo || !getToken()) return;
+  if (!s.autoSeconds || !s.repo || !hasToken()) return;
   const snapshot = takeSnapshot();
   if (!snapshot) return;
   const quiet = s.autoSeconds * 1000;
@@ -231,12 +282,12 @@ function addInterface() {
     const s = settings();
     $('cs-repo').value = s.repo; $('cs-branch').value = s.branch; $('cs-folder').value = s.folder;
     $('cs-auto').value = String(s.autoSeconds); $('cs-data').checked = s.includeData;
-    $('cs-token-state').textContent = getToken() ? 'saved ✓ (in this browser)' : 'not set in this browser';
+    $('cs-token-state').textContent = onServer() ? 'saved ✓ for all your browsers' : browserToken() ? (server() ? 'saved in this browser only. Paste it again to share it' : 'saved ✓ in this browser only') : 'not set';
   };
   show();
-  statusBox.textContent = settings().repo && getToken() ? 'Ready.' : 'Fill in the repo and token, then Save.';
+  statusBox.textContent = settings().repo && hasToken() ? 'Ready.' : 'Fill in the repo and token, then Save.';
 
-  $('cs-save').onclick = () => {
+  $('cs-save').onclick = async () => {
     const repo = cleanRepo($('cs-repo').value);
     if (!repo) { report(false, 'The repo should look like owner/name.'); return; }
     Object.assign(settings(), {
@@ -245,13 +296,19 @@ function addInterface() {
     });
     context().saveSettingsDebounced();
     const token = $('cs-token').value.trim();
-    if (token) {
-      try { localStorage.setItem(TOKEN_KEY, token); } catch { report(false, 'This browser would not store the token.'); return; }
-      $('cs-token').value = '';
-    }
-    show(); report(true, 'Settings saved.');
+    $('cs-token').value = '';
+    try {
+      if (token) await saveToken(token);
+      show();
+      if (!hasToken()) { report(true, 'Settings saved. Add your GitHub token next.'); return; }
+      statusBox.textContent = 'Checking with GitHub…'; statusBox.className = 'cs-status';
+      await readRepo(settings());
+      report(true, 'Saved. GitHub accepted the token.');
+    } catch (err) { show(); report(false, err.message); }
   };
-  $('cs-forget').onclick = () => { localStorage.removeItem(TOKEN_KEY); show(); report(true, 'Token removed from this browser.'); };
+  $('cs-forget').onclick = async () => {
+    try { await forgetToken(); show(); report(true, 'Token removed.'); } catch { report(false, 'The token could not be removed.'); }
+  };
   $('cs-push').onclick = pushOpenChat;
 
   // Same button in the wand menu, so it's reachable while playing.
