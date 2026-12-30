@@ -1,12 +1,13 @@
 {
-  "version": "1.0.3",
+  "version": "2.0.0",
   "name": "Chat Sync to GitHub",
   "identifier": "lumiverse_chat_sync",
-  "description": "Pushes your Lumiverse chats as readable Markdown to a private GitHub repo so ChatGPT or Codex can read them.",
+  "description": "Keeps every character card's chats in its own folder of a private GitHub repo, so ChatGPT or Codex can read them.",
   "author": "Finserrr",
   "permissions": [
     "chats",
     "chat_mutation",
+    "characters",
     "generation",
     "cors_proxy",
     "ui_panels"

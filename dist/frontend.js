@@ -18,19 +18,16 @@ const CSS = `
 
 export function setup(ctx) {
   const removeStyle = ctx.dom.addStyle(CSS);
-  const tab = ctx.ui.registerDrawerTab({ id: 'chat-sync', title: 'Chat Sync', shortName: 'Sync', iconSvg: ICON, description: 'Push chats to GitHub' });
+  const tab = ctx.ui.registerDrawerTab({ id: 'chat-sync', title: 'Chat Sync', shortName: 'Sync', iconSvg: ICON, description: 'Sync chats to GitHub' });
   const root = tab.root;
   root.innerHTML = `
     <div class="cs-wrap">
       <label>GitHub repo <small>owner/name, e.g. marcusjeanr-ctrl/lumiverse-chats</small><input id="cs-repo" autocomplete="off" spellcheck="false"></label>
-      <div class="cs-row">
-        <label style="flex:1">Branch<input id="cs-branch" autocomplete="off" spellcheck="false"></label>
-        <label style="flex:1">Folder<input id="cs-folder" autocomplete="off" spellcheck="false"></label>
-      </div>
+      <label>Branch<input id="cs-branch" autocomplete="off" spellcheck="false"></label>
       <label>GitHub token <small id="cs-token-state"></small><input id="cs-token" type="password" autocomplete="off" placeholder="Paste a new token to replace"></label>
-      <label>Auto-push <small>after the chat has been quiet this long</small>
+      <label>Sync by itself <small>after the chat has been quiet this long</small>
         <select id="cs-auto">
-          <option value="0">Off (button only)</option>
+          <option value="0">Off (buttons only)</option>
           <option value="0.1667">10 seconds</option>
           <option value="1">1 minute</option>
           <option value="5">5 minutes</option>
@@ -39,7 +36,8 @@ export function setup(ctx) {
         </select>
       </label>
       <label class="cs-check"><input type="checkbox" id="cs-data"> Include message data (tracker/extension info, useful for bug review)</label>
-      <div class="cs-row"><button id="cs-save" style="flex:1">Save</button><button id="cs-push" class="cs-primary" style="flex:1">Push this chat now</button></div>
+      <button id="cs-save">Save</button>
+      <div class="cs-row"><button id="cs-push" class="cs-primary" style="flex:1">Sync this card</button><button id="cs-all" style="flex:1">Sync everything</button></div>
       <div id="cs-status" class="cs-status">Loading…</div>
     </div>`;
   const $ = id => root.querySelector('#' + id);
@@ -50,18 +48,19 @@ export function setup(ctx) {
   $('cs-save').addEventListener('click', () => {
     const token = $('cs-token').value;
     send({ type: 'chatsync:save', token, settings: {
-      repo: $('cs-repo').value, branch: $('cs-branch').value, folder: $('cs-folder').value,
+      repo: $('cs-repo').value, branch: $('cs-branch').value,
       autoMinutes: Number($('cs-auto').value), includeData: $('cs-data').checked,
     } });
     $('cs-token').value = '';
     status('Saving…');
   });
-  $('cs-push').addEventListener('click', () => { status('Pushing…'); send({ type: 'chatsync:push_now' }); });
+  $('cs-push').addEventListener('click', () => { status('Syncing…'); send({ type: 'chatsync:push_now' }); });
+  $('cs-all').addEventListener('click', () => { status('Checking cards…'); send({ type: 'chatsync:push_all' }); });
 
   const unsubscribe = ctx.onBackendMessage(msg => {
     if (msg?.type === 'chatsync:state') {
       const s = msg.settings;
-      $('cs-repo').value = s.repo; $('cs-branch').value = s.branch; $('cs-folder').value = s.folder;
+      $('cs-repo').value = s.repo; $('cs-branch').value = s.branch;
       $('cs-auto').value = String(s.autoMinutes); $('cs-data').checked = s.includeData;
       $('cs-token-state').textContent = msg.hasToken ? 'saved ✓ (stored encrypted)' : 'not set';
       if ($('cs-status').textContent === 'Loading…') status(s.repo && msg.hasToken ? 'Ready.' : 'Fill in the repo and token, then Save.');
